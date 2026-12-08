@@ -216,3 +216,13 @@ func detailSelectedCellStyle(focused bool) lipgloss.Style {
 		Foreground(textStrong).
 		Background(panelBgAccent)
 }
+
+// Log selections override embedded log colors to keep the selected range clear.
+var tailSelectionStyle = lipgloss.NewStyle().
+	Foreground(textOnAccent).
+	Background(accentFill)
+
+var searchHighlightStyle = lipgloss.NewStyle().
+	Background(theme.SearchBg).
+	Foreground(theme.SearchFg).
+	Bold(true)

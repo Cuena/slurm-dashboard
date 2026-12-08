@@ -641,16 +641,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.help.ShowAll = !m.help.ShowAll
 				return m, nil
 			}
-			// Capture mouse toggle from tail view to keep state in sync
-			if key.Matches(msg, tailKeys.ToggleMouse) && !wasInSearchMode {
-				m.mouseEnabled = !m.mouseEnabled
-				if m.mouseEnabled {
-					cmds = append(cmds, tea.EnableMouseCellMotion)
-				} else {
-					cmds = append(cmds, tea.DisableMouse)
-				}
-				// TailModel also needs to handle this to update its UI, so we continue
-			}
 		}
 
 		var newTail tea.Model

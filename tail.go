@@ -22,8 +22,8 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
-	"github.com/muesli/reflow/wordwrap"
 )
 
 // defaultMaxLogLines caps the number of log lines kept in memory per pane.
@@ -217,7 +217,7 @@ type TailModel struct {
 
 type selectionPoint struct {
 	line int
-	col  int
+	col  int // Visible terminal columns; ANSI sequences have no width.
 }
 
 type paneGeometry struct {
@@ -250,7 +250,29 @@ func (m TailModel) InCopyMode() bool {
 }
 
 func (m TailModel) CopyFooterView() string {
-	message := "SELECT  drag to extend  •  wheel to scroll  •  Ctrl+y copy  •  y exit"
+	summary := "SELECT"
+	if m.selectionPane != "" && m.selectionAnchor != m.selectionCursor {
+		start, end := normalizeSelection(m.selectionAnchor, m.selectionCursor)
+		rows := end.line - start.line + 1
+		if end.col == 0 && rows > 1 {
+			rows--
+		}
+		label := "rows"
+		if rows == 1 {
+			label = "row"
+		}
+		summary = fmt.Sprintf("SELECT %d %s", rows, label)
+	}
+	message := summary + "  •  drag + wheel to extend  •  Ctrl+y copy  •  y exit"
+	if m.width < 75 {
+		message = summary + "  •  drag+wheel  •  ^y copy  •  y exit"
+	}
+	if m.width < 55 {
+		message = summary + "  •  ^y copy  •  y exit"
+	}
+	if m.width < 40 {
+		message = "^y copy  •  y exit"
+	}
 	if m.copyFeedback != "" {
 		message = m.copyFeedback + "  •  y exit"
 	}
@@ -262,7 +284,7 @@ func (m TailModel) CopyFooterView() string {
 		Foreground(textStrong).
 		Background(panelBgAccent).
 		Width(width).
-		Render(message)
+		Render(runewidth.Truncate(message, width, "…"))
 }
 
 // Helper for hidden border
@@ -283,16 +305,6 @@ const (
 )
 
 var tailSessionCounter atomic.Uint64
-
-var searchHighlightStyle = lipgloss.NewStyle().
-	Background(theme.SearchBg).
-	Foreground(theme.SearchFg).
-	Bold(true).
-	Padding(0, 1)
-
-var tailSelectionStyle = lipgloss.NewStyle().
-	Foreground(selectionFg).
-	Background(selectionBg)
 
 func NewTailModel(jobID, stdoutPath, stderrPath string, width, height int, mode TailMode) TailModel {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -417,16 +429,19 @@ func (m *TailModel) recalculateLayout() {
 		return
 	}
 
-	vpHeight := m.height
+	// The parent model appends a one-line footer in copy mode.
+	vpHeight := m.height - 1
+	minHeight := 1
 	if !m.copyMode {
 		// Reserve space for the shared toolbar, pane chrome, and a small safety buffer.
 		vpHeight = m.height - 5 - tailToolbarHeight
+		minHeight = 5
 	}
 	if m.inSearchMode {
 		vpHeight -= searchOverlayHeight
 	}
-	if vpHeight < 5 {
-		vpHeight = 5
+	if vpHeight < minHeight {
+		vpHeight = minHeight
 	}
 
 	var stdoutWidth, stderrWidth int
@@ -587,13 +602,7 @@ func (m *TailModel) appendLogLines(pane string, lines *[]string, wrapped *[]stri
 }
 
 func (m *TailModel) wrapLine(line string, width int) string {
-	if line == "" {
-		return ""
-	}
-	if width <= 0 {
-		return line
-	}
-	return wordwrap.String(line, width)
+	return wrapLogLine(line, width)
 }
 
 func (m *TailModel) activeSearchTerm() string {
@@ -610,6 +619,7 @@ func (m *TailModel) clearSelection() {
 	m.selectionAnchor = selectionPoint{}
 	m.selectionCursor = selectionPoint{}
 	m.selecting = false
+	m.selectionAutoScrollPending = false
 }
 
 func (m TailModel) hasSelectionInPane(pane string) bool {
@@ -656,24 +666,6 @@ func flattenWrappedLinesWithBreaks(wrapped []string) ([]string, []bool) {
 
 func visualLineCount(block string) int {
 	return strings.Count(block, "\n") + 1
-}
-
-func runeLen(s string) int {
-	return len([]rune(s))
-}
-
-func runeSlice(s string, start, end int) string {
-	r := []rune(s)
-	if start < 0 {
-		start = 0
-	}
-	if end > len(r) {
-		end = len(r)
-	}
-	if start > end {
-		start = end
-	}
-	return string(r[start:end])
 }
 
 func limitUTF8Bytes(text string, limit int) (string, bool) {
@@ -879,13 +871,16 @@ func (m TailModel) paneSelectionPoint(pane string, x, y int, clampToViewport boo
 	}
 
 	col := localX
-	maxCol := runeLen(lines[line])
+	maxCol := ansi.StringWidth(lines[line])
 	if col < 0 {
 		col = 0
 	}
 	if col > maxCol {
 		col = maxCol
 	}
+	// Snap to the start of a wide grapheme rather than splitting it when the
+	// pointer lands on its second terminal cell.
+	col = ansi.StringWidth(ansi.Truncate(lines[line], col, ""))
 	return selectionPoint{line: line, col: col}, true
 }
 
@@ -1027,33 +1022,16 @@ func (m *TailModel) extendSelectionAfterWheel(pane string, previousOffset, x, y 
 		return false
 	}
 
-	lines := m.paneVisualLines(pane)
-	if len(lines) == 0 {
-		return false
-	}
-	start, end := normalizeSelection(m.selectionAnchor, m.selectionCursor)
 	point, ok := m.paneSelectionPoint(pane, x, y, true)
 	if !ok {
 		return false
 	}
 
-	if delta < 0 {
-		start.line += delta
-		if start.line < 0 {
-			start.line = 0
-		}
-		start.col = point.col
-		m.selectionAnchor = end
-		m.selectionCursor = start
-	} else {
-		end.line += delta
-		if end.line >= len(lines) {
-			end.line = len(lines) - 1
-		}
-		end.col = point.col
-		m.selectionAnchor = start
-		m.selectionCursor = end
-	}
+	// The press anchors the selection to the log; the moving endpoint stays
+	// under the pointer across wheel, motion, and release events.
+	m.selectionMouseX = x
+	m.selectionMouseY = y
+	m.selectionCursor = point
 	return true
 }
 
@@ -1087,7 +1065,7 @@ func (m TailModel) selectionBoundsForLine(pane string, lineIndex int, line strin
 		return 0, 0, false
 	}
 
-	lineLen := runeLen(line)
+	lineLen := ansi.StringWidth(line)
 	selStart := 0
 	selEnd := lineLen
 	if lineIndex == start.line {
@@ -1138,7 +1116,7 @@ func (m TailModel) selectedText() string {
 	var b strings.Builder
 	for i := start.line; i <= end.line; i++ {
 		line := lines[i]
-		lineLen := runeLen(line)
+		lineLen := ansi.StringWidth(line)
 
 		selStart := 0
 		if i == start.line {
@@ -1164,33 +1142,11 @@ func (m TailModel) selectedText() string {
 			selStart, selEnd = selEnd, selStart
 		}
 
-		b.WriteString(runeSlice(line, selStart, selEnd))
+		b.WriteString(ansi.Strip(ansi.Cut(line, selStart, selEnd)))
 		if i < end.line && i+1 < len(hardBreakBefore) && hardBreakBefore[i+1] {
 			b.WriteByte('\n')
 		}
 	}
-	return b.String()
-}
-
-func renderLineForSearch(line, needle string) string {
-	if needle == "" {
-		return line
-	}
-	return highlightMatches(line, needle)
-}
-
-func renderDecoratedLine(line, needle string, selStart, selEnd int, selected bool) string {
-	if !selected {
-		return renderLineForSearch(line, needle)
-	}
-	prefix := runeSlice(line, 0, selStart)
-	selection := runeSlice(line, selStart, selEnd)
-	suffix := runeSlice(line, selEnd, runeLen(line))
-
-	var b strings.Builder
-	b.WriteString(renderLineForSearch(prefix, needle))
-	b.WriteString(tailSelectionStyle.Render(renderLineForSearch(selection, needle)))
-	b.WriteString(renderLineForSearch(suffix, needle))
 	return b.String()
 }
 
@@ -1208,31 +1164,6 @@ func (m *TailModel) rebuildPaneContent(pane string, b *strings.Builder, wrapped 
 			lineIndex++
 		}
 	}
-}
-
-func highlightMatches(line, needle string) string {
-	if needle == "" || strings.TrimSpace(line) == "" {
-		return line
-	}
-
-	lowerLine := strings.ToLower(line)
-	var b strings.Builder
-	i := 0
-
-	for i < len(line) {
-		idx := strings.Index(lowerLine[i:], needle)
-		if idx == -1 {
-			b.WriteString(line[i:])
-			break
-		}
-		start := i + idx
-		end := start + len(needle)
-		b.WriteString(line[i:start])
-		match := strings.ToUpper(line[start:end])
-		b.WriteString(searchHighlightStyle.Render(match))
-		i = end
-	}
-	return b.String()
 }
 
 func (m *TailModel) refreshViewportContent() {
@@ -1272,6 +1203,7 @@ func (m *TailModel) enterCopyMode() tea.Cmd {
 	}
 	m.clearSelection()
 	m.copyMode = true
+	m.copyFeedback = ""
 	m.following = false
 	m.prevMode = m.mode
 	m.prevShowBorders = m.showBorders
@@ -1290,9 +1222,9 @@ func (m *TailModel) enterCopyMode() tea.Cmd {
 	m.showBorders = false
 	m.recalculateLayout()
 
-	if m.prevMouseEnabled {
-		m.mouseEnabled = false
-		return tea.DisableMouse
+	if !m.mouseEnabled {
+		m.mouseEnabled = true
+		return tea.EnableMouseCellMotion
 	}
 	return nil
 }
@@ -1302,6 +1234,7 @@ func (m *TailModel) exitCopyMode() tea.Cmd {
 		return nil
 	}
 
+	m.clearSelection()
 	m.copyMode = false
 	m.mode = m.prevMode
 	m.showBorders = m.prevShowBorders
@@ -1309,9 +1242,12 @@ func (m *TailModel) exitCopyMode() tea.Cmd {
 	m.activePane = m.prevActivePane
 	m.recalculateLayout()
 
-	if m.prevMouseEnabled {
-		m.mouseEnabled = true
-		return tea.EnableMouseCellMotion
+	if m.mouseEnabled != m.prevMouseEnabled {
+		m.mouseEnabled = m.prevMouseEnabled
+		if m.mouseEnabled {
+			return tea.EnableMouseCellMotion
+		}
+		return tea.DisableMouse
 	}
 	return nil
 }
@@ -1557,7 +1493,16 @@ func (m TailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.showBorders = !m.showBorders
 		case key.Matches(msg, tailKeys.ToggleMouse):
+			// Copy mode owns the mouse until it restores the previous setting.
+			if m.copyMode {
+				break
+			}
 			m.mouseEnabled = !m.mouseEnabled
+			if m.mouseEnabled {
+				cmds = append(cmds, tea.EnableMouseCellMotion)
+			} else {
+				cmds = append(cmds, tea.DisableMouse)
+			}
 		case key.Matches(msg, tailKeys.Search):
 			m.inSearchMode = true
 			if focusCmd := m.searchInput.Focus(); focusCmd != nil {
@@ -1600,7 +1545,7 @@ func (m TailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			if len(lines) > 0 {
-				text := strings.Join(lines, "\n")
+				text := ansi.Strip(strings.Join(lines, "\n"))
 				copyText, truncated := limitUTF8Bytes(text, maxOSC52Bytes)
 				if truncated {
 					m.copyFeedback = "copied first 100 KiB (pane was larger)"
@@ -1661,10 +1606,6 @@ func (m TailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMsg:
-		if m.copyMode {
-			break
-		}
-
 		pane := m.paneFromMouse(msg.X, msg.Y)
 		if pane == "stdout" {
 			m.activePane = 0
@@ -1678,6 +1619,9 @@ func (m TailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if isWheelMouse(msg) {
 			targetPane := pane
+			if m.selecting && m.selectionPane != "" {
+				targetPane = m.selectionPane
+			}
 			if targetPane == "" {
 				if m.mode == TailModeStdout {
 					targetPane = "stdout"
@@ -1723,6 +1667,7 @@ func (m TailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			m.following = false
+			m.copyFeedback = ""
 			m.selectionPane = pane
 			m.selectionAnchor = pt
 			m.selectionCursor = pt
@@ -1939,7 +1884,7 @@ func (m *TailModel) performSearch(query string, forward bool) {
 		} // wrap around? or stop? let's wrap
 
 		for i := start; i < len(lines); i++ {
-			if strings.Contains(strings.ToLower(lines[i]), query) {
+			if strings.Contains(strings.ToLower(ansi.Strip(lines[i])), query) {
 				foundIndex = i
 				break
 			}
@@ -1947,7 +1892,7 @@ func (m *TailModel) performSearch(query string, forward bool) {
 		// Wrap around
 		if foundIndex == -1 {
 			for i := 0; i < start; i++ {
-				if strings.Contains(strings.ToLower(lines[i]), query) {
+				if strings.Contains(strings.ToLower(ansi.Strip(lines[i])), query) {
 					foundIndex = i
 					break
 				}
@@ -1961,7 +1906,7 @@ func (m *TailModel) performSearch(query string, forward bool) {
 		}
 
 		for i := start; i >= 0; i-- {
-			if strings.Contains(strings.ToLower(lines[i]), query) {
+			if strings.Contains(strings.ToLower(ansi.Strip(lines[i])), query) {
 				foundIndex = i
 				break
 			}
@@ -1969,7 +1914,7 @@ func (m *TailModel) performSearch(query string, forward bool) {
 		// Wrap around
 		if foundIndex == -1 {
 			for i := len(lines) - 1; i > start; i-- {
-				if strings.Contains(strings.ToLower(lines[i]), query) {
+				if strings.Contains(strings.ToLower(ansi.Strip(lines[i])), query) {
 					foundIndex = i
 					break
 				}

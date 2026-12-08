@@ -433,3 +433,54 @@ func TestPollingDoesNotStarvePendingDetails(t *testing.T) {
 		t.Fatal("polling invalidated a pending debounce or details command")
 	}
 }
+
+func TestTailCopyModeMouseRoutingAndLayout(t *testing.T) {
+	for _, mouseEnabled := range []bool{false, true} {
+		m := NewModel()
+		m.applyWindowSize(80, 16)
+		m.mouseEnabled = mouseEnabled
+		m.mouseEnabledBeforeTail = mouseEnabled
+		m.inTailView = true
+		m.tailModel = NewTailModel("101", "", "", 80, 16, TailModeStdout)
+		m.tailModel.mouseEnabled = mouseEnabled
+		m.tailModel.stdoutLines = []string{"first log line"}
+		m.tailModel.refreshStdoutContent()
+		model, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		m = model.(Model)
+		if !m.mouseEnabled || !m.tailModel.mouseEnabled || !m.tailModel.copyMode {
+			t.Fatal("parent did not synchronize copy-mode mouse state")
+		}
+		messages := runTeaCmd(cmd)
+		if mouseEnabled && len(messages) != 0 || !mouseEnabled && len(messages) != 1 {
+			t.Fatalf("unexpected copy-mode mouse commands: %v", messages)
+		}
+		for _, width := range []int{80, 40, 20} {
+			model, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 16})
+			m = model.(Model)
+			viewWidth, viewHeight := measureView(m.View())
+			if viewWidth > width || viewHeight != 16 {
+				t.Fatalf("copy window including footer does not fit %dx16: %dx%d", width, viewWidth, viewHeight)
+			}
+			if !strings.HasPrefix(m.View(), "first log line") {
+				t.Fatal("copy view shifted the first log row away from mouse Y=0")
+			}
+		}
+		model, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+		m = model.(Model)
+		if !m.mouseEnabled || !m.tailModel.mouseEnabled || len(runTeaCmd(cmd)) != 0 {
+			t.Fatal("mouse toggle disabled selection inside copy mode")
+		}
+		model, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		m = model.(Model)
+		if m.mouseEnabled != mouseEnabled || m.tailModel.mouseEnabled != mouseEnabled {
+			t.Fatal("copy-mode exit did not restore mouse state in both models")
+		}
+		runTeaCmd(cmd)
+		// Ordinary tail mouse toggling is owned by TailModel and routed once.
+		model, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+		m = model.(Model)
+		if m.mouseEnabled == mouseEnabled || m.tailModel.mouseEnabled == mouseEnabled || len(runTeaCmd(cmd)) != 1 {
+			t.Fatal("ordinary tail mouse toggle was not synchronized and routed once")
+		}
+	}
+}

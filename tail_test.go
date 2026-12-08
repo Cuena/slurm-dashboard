@@ -15,6 +15,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func runTeaCmd(cmd tea.Cmd) []tea.Msg {
@@ -127,77 +128,95 @@ func TestTailSelectionDoesNotInsertNewlinesAtVisualWraps(t *testing.T) {
 	}
 	m.selectionPane = "stdout"
 	m.selectionAnchor = selectionPoint{line: 0, col: 0}
-	m.selectionCursor = selectionPoint{line: 1, col: runeLen(visual[1])}
-	if got := m.selectedText(); strings.Contains(got, "\n") {
-		t.Fatalf("visual wrapping must not add copied newlines: %q", got)
+	m.selectionCursor = selectionPoint{line: len(visual) - 1, col: ansi.StringWidth(visual[len(visual)-1])}
+	if got := m.selectedText(); got != m.stdoutLines[0] {
+		t.Fatalf("visual wrapping must preserve copied spaces and text: %q, want %q", got, m.stdoutLines[0])
 	}
 }
 
-func TestTailCopyModeUsesNativeTerminalSelection(t *testing.T) {
-	m := NewTailModel("1", "", "", 80, 12, TailModeStdout)
-	if m.mouseEnabled {
-		t.Fatalf("expected mouse to start disabled")
-	}
-
-	enterCmd := m.enterCopyMode()
-	if !m.copyMode {
-		t.Fatalf("expected copy mode to be active")
-	}
-	if m.mouseEnabled {
-		t.Fatalf("expected copy mode to keep mouse disabled for native terminal selection")
-	}
-	if enterCmd != nil {
-		t.Fatalf("expected no mouse command when entering copy mode from mouse-off state")
-	}
-
-	exitCmd := m.exitCopyMode()
-	if m.copyMode {
-		t.Fatalf("expected copy mode to be cleared")
-	}
-	if m.mouseEnabled {
-		t.Fatalf("expected mouse state to be restored after exiting copy mode")
-	}
-	if exitCmd != nil {
-		t.Fatalf("expected no mouse command when exiting copy mode to mouse-off state")
-	}
-
-	m.mouseEnabled = true
-	enterCmd = m.enterCopyMode()
-	if m.mouseEnabled {
-		t.Fatalf("expected copy mode to disable mouse when it was previously enabled")
-	}
-	if enterCmd == nil {
-		t.Fatalf("expected disable-mouse command when entering copy mode from mouse-on state")
-	}
-
-	exitCmd = m.exitCopyMode()
-	if !m.mouseEnabled {
-		t.Fatalf("expected copy mode exit to restore previous mouse-on state")
-	}
-	if exitCmd == nil {
-		t.Fatalf("expected enable-mouse command when restoring previous mouse-on state")
+func TestTailCopyModeEnablesMouseAndRestoresSettings(t *testing.T) {
+	for _, mouseEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mouse=%v", mouseEnabled), func(t *testing.T) {
+			m := NewTailModel("1", "", "", 80, 16, TailModeBoth)
+			m.mouseEnabled = mouseEnabled
+			m.activePane = 1
+			m.stacked = true
+			m.copyFeedback = "old feedback"
+			model, enterCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			m = model.(TailModel)
+			if !m.copyMode || !m.mouseEnabled || m.following || m.mode != TailModeStderr || m.showBorders {
+				t.Fatalf("copy mode did not enable mouse selection for the active pane: %+v", m)
+			}
+			if (enterCmd != nil) == mouseEnabled {
+				t.Fatal("expected mouse command only when enabling mouse input")
+			}
+			if m.copyFeedback != "" {
+				t.Fatal("copy mode retained feedback from a previous copy")
+			}
+			model, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			m = model.(TailModel)
+			if m.copyMode || m.mouseEnabled != mouseEnabled || m.mode != TailModeBoth || !m.showBorders || !m.stacked || m.activePane != 1 {
+				t.Fatal("leaving copy mode did not restore the previous settings")
+			}
+		})
 	}
 }
 
-func TestTailCopyModeIgnoresMouseSelectionEvents(t *testing.T) {
-	m := NewTailModel("1", "", "", 80, 12, TailModeStdout)
-	for i := 0; i < 40; i++ {
-		m.stdoutLines = append(m.stdoutLines, fmt.Sprintf("line-%03d payload", i))
-	}
-	m.refreshViewportContent()
-	m.enterCopyMode()
-
-	model, _ := m.Update(tea.MouseMsg{
-		X:      6,
-		Y:      4,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
-		Type:   tea.MouseLeft,
-	})
-	m = model.(TailModel)
-
-	if m.selecting || m.selectionPane != "" {
-		t.Fatalf("expected copy mode to ignore in-app mouse selection, selecting=%v pane=%q", m.selecting, m.selectionPane)
+func TestTailCopyModeDragWheelReleaseAndCopy(t *testing.T) {
+	for _, mode := range []TailMode{TailModeStdout, TailModeStderr} {
+		t.Run(fmt.Sprintf("mode=%d", mode), func(t *testing.T) {
+			m := NewTailModel("1", "", "", 80, 16, mode)
+			for i := 0; i < 100; i++ {
+				m.stdoutLines = append(m.stdoutLines, fmt.Sprintf("out-%03d payload", i))
+				m.stderrLines = append(m.stderrLines, fmt.Sprintf("err-%03d payload", i))
+			}
+			m.refreshViewportContent()
+			model, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			m = model.(TailModel)
+			pane, prefix := "stdout", "out"
+			if mode == TailModeStderr {
+				pane, prefix = "stderr", "err"
+			}
+			// Exercise wheel reversal, motion after scrolling, and release. All
+			// must agree on the endpoint while the initial anchor stays fixed.
+			events := []tea.MouseMsg{
+				{X: 0, Y: 4, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft},
+				{X: 7, Y: 6, Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft},
+				{X: 7, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown},
+				{X: 7, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown},
+				{X: 7, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp},
+				{X: 7, Y: 6, Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft},
+				{X: 7, Y: 6, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft},
+			}
+			for i, event := range events {
+				model, _ = m.Update(event)
+				m = model.(TailModel)
+				if m.selectionPane != pane || m.selectionAnchor != (selectionPoint{line: 4, col: 0}) {
+					t.Fatalf("event %d moved the anchor: pane=%s anchor=%+v", i, m.selectionPane, m.selectionAnchor)
+				}
+				point, _ := m.paneSelectionPoint(pane, event.X, event.Y, true)
+				if m.selectionCursor != point {
+					t.Fatalf("event %d detached endpoint from pointer: got %+v want %+v", i, m.selectionCursor, point)
+				}
+			}
+			if m.selecting {
+				t.Fatal("release did not finish the drag")
+			}
+			wantLines := []string{}
+			for i := 4; i < 9; i++ {
+				wantLines = append(wantLines, fmt.Sprintf("%s-%03d payload", prefix, i))
+			}
+			wantLines = append(wantLines, prefix+"-009")
+			want := strings.Join(wantLines, "\n")
+			if got := m.selectedText(); got != want {
+				t.Fatalf("selected text = %q, want %q", got, want)
+			}
+			model, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+			m = model.(TailModel)
+			if cmd == nil || m.copyFeedback != fmt.Sprintf("copied %d bytes", len(want)) {
+				t.Fatalf("Ctrl+y did not copy the selected text: %q", m.copyFeedback)
+			}
+		})
 	}
 }
 
@@ -275,7 +294,8 @@ func TestTailMouseWheelExtendsSelectionWhileDragging(t *testing.T) {
 	}
 	m.refreshStdoutContent()
 
-	startX, startY := 1, 3
+	geom, _ := m.paneGeometry("stdout")
+	startX, startY := geom.contentX, geom.contentY+2
 	model, _ := m.Update(tea.MouseMsg{
 		X:      startX,
 		Y:      startY,
@@ -316,7 +336,7 @@ func TestTailMouseWheelExtendsSelectionWhileDragging(t *testing.T) {
 	}
 }
 
-func TestTailWheelUpKeepsLowerSelectionEndpointAttachedToContent(t *testing.T) {
+func TestTailWheelUpKeepsAnchorAttachedToContent(t *testing.T) {
 	m := NewTailModel("1", "", "", 90, 20, TailModeStdout)
 	for i := 0; i < 120; i++ {
 		m.stdoutLines = append(m.stdoutLines, fmt.Sprintf("line-%03d payload", i))
@@ -324,31 +344,21 @@ func TestTailWheelUpKeepsLowerSelectionEndpointAttachedToContent(t *testing.T) {
 	m.refreshStdoutContent()
 	m.stdoutView.YOffset = 50
 	m.selectionPane = "stdout"
-	m.selectionAnchor = selectionPoint{line: 50, col: 0}
-	m.selectionCursor = selectionPoint{line: 60, col: 8}
+	m.selectionAnchor = selectionPoint{line: 60, col: 8}
+	m.selectionCursor = selectionPoint{line: 52, col: 4}
 	m.selecting = true
 
-	geom, ok := m.paneGeometry("stdout")
-	if !ok {
-		t.Fatalf("expected stdout geometry")
-	}
+	geom, _ := m.paneGeometry("stdout")
 	model, _ := m.Update(tea.MouseMsg{
-		X:      geom.contentX + 4,
-		Y:      geom.contentY + 2,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonWheelUp,
-		Type:   tea.MouseWheelUp,
+		X: geom.contentX + 4, Y: geom.contentY + 2,
+		Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp,
 	})
 	updated := model.(TailModel)
-	start, end := normalizeSelection(updated.selectionAnchor, updated.selectionCursor)
-	if end.line != 60 || end.col != 8 {
-		t.Fatalf("expected lower endpoint to remain on original content, got %+v", end)
+	if updated.selectionAnchor != m.selectionAnchor {
+		t.Fatalf("wheel moved the original anchor: %+v", updated.selectionAnchor)
 	}
-	if start.line >= 50 {
-		t.Fatalf("expected wheel-up to extend selection upward, got start line %d", start.line)
-	}
-	if updated.stdoutView.YOffset >= 50 {
-		t.Fatalf("expected viewport to scroll upward, got offset %d", updated.stdoutView.YOffset)
+	if updated.selectionCursor != (selectionPoint{line: 49, col: 4}) {
+		t.Fatalf("wheel did not keep the endpoint under the pointer: %+v", updated.selectionCursor)
 	}
 }
 

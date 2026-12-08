@@ -88,7 +88,7 @@ overlay is open. Automatic refresh continues through confirmation dialogs.
 - `Tab`: switch active pane (in dual pane mode)
 - `s`: toggle split layout
 - `x`: toggle borders
-- `y`: native terminal copy mode
+- `y`: drag-and-scroll copy mode
 - `Ctrl+y`: copy selection
 - `Y`: copy full active pane
 - `v`: open the active log in `$PAGER`, or `less -R +G` when available, otherwise `vim -R`
@@ -100,11 +100,17 @@ quitting cancels pending startup and closes its tail processes.
 
 Copy uses OSC52, so clipboard support depends on your terminal/tmux setup.
 
-`y` enables native terminal selection: use your terminal's normal selection
-and copy shortcuts, then press `y` to leave. Outside native copy mode, enable
-mouse input with `m` to drag an application-managed selection; dragging beyond
-the pane scrolls while extending it. `Ctrl+y` copies that selection through
-OSC52. Copies larger than 100 KiB are explicitly reported as truncated.
+`y` opens the active log in copy mode and enables mouse input. Hold left-click
+and drag to select text; use the wheel while holding to extend the selection
+beyond the screen. Dragging to the top or bottom edge also scrolls automatically.
+Release the button, then press `Ctrl+y` to copy the highlighted text through
+OSC52. The footer shows the selected row count. Highlighting overrides log
+colors, and copied text contains plain text without color codes. Wrapping
+preserves spaces and long paths. Press `y` to leave and restore the previous
+layout and mouse setting.
+Outside copy mode, `m` enables the same application-managed selection. With
+mouse input off, use your terminal's normal selection and copy shortcuts.
+Copies larger than 100 KiB are explicitly reported as truncated.
 
 ## Environment Variables
 
